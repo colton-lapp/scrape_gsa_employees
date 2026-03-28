@@ -1,11 +1,15 @@
 """
-GSA Employee Scraper
+GSA Employee Listings Scraper  (step 1 of 2)
+Scrapes the paginated employer listing pages to collect employee names, titles, and profile URLs.
+Run scrape_profiles.py afterwards to enrich with salary and full job title history.
+
 Usage:
-  python3 scraper.py                          # auto-resume, scrape all 400 pages
-  python3 scraper.py --end-page 5             # scrape pages 1-5 (good for testing)
-  python3 scraper.py --start-page 50          # start from page 50
-  python3 scraper.py --export-csv out.csv     # export DB to CSV and exit
-  python3 scraper.py --debug-html             # dump page 1 HTML to debug.html and exit
+  python3 scrape_listings.py                          # auto-resume, scrape all 400 pages
+  python3 scrape_listings.py --end-page 5             # scrape pages 1-5 (good for testing)
+  python3 scrape_listings.py --start-page 50          # start from page 50
+  python3 scrape_listings.py --fill-gaps              # re-scrape any pages missing from the DB
+  python3 scrape_listings.py --debug-html             # dump page 1 HTML to debug.html and exit
+  python3 export_csv.py                               # export results to CSV (separate script)
 """
 import argparse
 import csv
@@ -30,7 +34,10 @@ BACKOFF_DELAYS = [15, 30, 60, 120]   # seconds to wait after each zero-row page
 MAX_CONSECUTIVE_EMPTY = 5            # give up after this many consecutive zero-row pages
 
 # Restart the driver every this many pages to avoid Chrome process accumulation
-DRIVER_RESTART_INTERVAL = 50
+DRIVER_RESTART_INTERVAL = 100
+
+# In default mode, retry the full range this many times to catch skipped pages
+MAX_PASSES = 5
 
 
 # ── Database ──────────────────────────────────────────────────────────────────
@@ -179,19 +186,6 @@ def parse_employees(page_source: str) -> list[dict]:
     return employees
 
 
-# ── Export ────────────────────────────────────────────────────────────────────
-
-def export_csv(conn: sqlite3.Connection, path: str) -> None:
-    rows = conn.execute(
-        "SELECT name, job_title, employer, profile_url, page_number, scraped_at FROM employees ORDER BY page_number, id"
-    ).fetchall()
-    with open(path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=["name", "job_title", "employer", "profile_url", "page_number", "scraped_at"])
-        writer.writeheader()
-        writer.writerows([dict(r) for r in rows])
-    print(f"Exported {len(rows)} rows to {path}")
-
-
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 def page_url(page: int) -> str:
@@ -215,15 +209,11 @@ def main() -> None:
     parser.add_argument("--end-page", type=int, default=400, help="Last page to scrape (default: 400)")
     parser.add_argument("--delay-min", type=float, default=3.0, help="Min seconds between pages (default: 3)")
     parser.add_argument("--delay-max", type=float, default=6.0, help="Max seconds between pages (default: 6)")
-    parser.add_argument("--export-csv", metavar="FILE", help="Export DB to CSV and exit")
     parser.add_argument("--debug-html", action="store_true", help="Dump page 1 HTML to debug.html and exit")
+    parser.add_argument("--fill-gaps", action="store_true", help="Scrape only pages missing from the DB within --start-page/--end-page range")
     args = parser.parse_args()
 
     conn = init_db(DB_PATH)
-
-    if args.export_csv:
-        export_csv(conn, args.export_csv)
-        return
 
     scraped = get_scraped_pages(conn)
 
@@ -245,81 +235,104 @@ def main() -> None:
             quit_driver(driver, tmpdir)
         return
 
-    # Determine start page
-    if args.start_page is not None:
-        start = args.start_page
-    elif scraped:
-        start = max(scraped) + 1
-        print(f"Resuming from page {start} ({len(scraped)} pages already done)")
-    else:
-        start = 1
+    # Determine range
+    start = args.start_page if args.start_page is not None else 1
+    full_range = range(start, args.end_page + 1)
 
-    pages_to_scrape = [p for p in range(start, args.end_page + 1) if p not in scraped]
+    # fill-gaps and explicit --start-page are single-pass; default mode retries up to MAX_PASSES
+    single_pass = args.fill_gaps or args.start_page is not None
+    max_passes = 1 if single_pass else MAX_PASSES
 
-    if not pages_to_scrape:
-        print("Nothing to scrape — all pages in range already done.")
-        return
-
-    print(f"Scraping pages {pages_to_scrape[0]}–{args.end_page} ({len(pages_to_scrape)} pages)")
-
-    driver, tmpdir = make_driver()
-    pages_done = 0
-    consecutive_empty = 0
+    session_total = 0
 
     try:
-        for i, page in enumerate(pages_to_scrape):
+        for pass_num in range(1, max_passes + 1):
+            scraped = get_scraped_pages(conn)
 
-            # Periodically restart the driver to prevent Chrome process accumulation
-            if i > 0 and i % DRIVER_RESTART_INTERVAL == 0:
-                print(f"  [restart] Recycling Chrome driver after {DRIVER_RESTART_INTERVAL} pages...")
-                quit_driver(driver, tmpdir)
-                driver, tmpdir = make_driver()
+            if args.fill_gaps:
+                pages_to_scrape = [p for p in full_range if p not in scraped]
+                if pass_num == 1:
+                    print(f"Fill-gaps mode: {len(pages_to_scrape)} missing pages in {start}–{args.end_page}")
+            else:
+                pages_to_scrape = [p for p in full_range if p not in scraped]
 
-            url = page_url(page)
+            if not pages_to_scrape:
+                print("All pages in range complete.")
+                break
+
+            if max_passes > 1:
+                print(f"\n=== Pass {pass_num}/{max_passes}: {len(pages_to_scrape)} pages remaining ===")
+            else:
+                print(f"Scraping {len(pages_to_scrape)} pages (first: {pages_to_scrape[0]}, last: {pages_to_scrape[-1]})")
+
+            driver, tmpdir = make_driver()
+            pages_done = 0
+            consecutive_empty = 0
+
             try:
-                driver.get(url)
-                delay = random.uniform(args.delay_min, args.delay_max)
-                time.sleep(delay)
+                for i, page in enumerate(pages_to_scrape):
 
-                source = driver.page_source
-                employees = parse_employees(source)
-                insert_employees(conn, employees, page)
+                    if i > 0 and i % DRIVER_RESTART_INTERVAL == 0:
+                        print(f"  [restart] Recycling Chrome driver after {DRIVER_RESTART_INTERVAL} pages...")
+                        quit_driver(driver, tmpdir)
+                        driver, tmpdir = make_driver()
 
-                pages_done += 1
-                total_employees = conn.execute("SELECT COUNT(*) FROM employees").fetchone()[0]
-                print(f"Page {page}/{args.end_page} — {len(employees)} employees found  (total in DB: {total_employees})")
+                    url = page_url(page)
+                    try:
+                        driver.get(url)
+                        delay = random.uniform(args.delay_min, args.delay_max)
+                        time.sleep(delay)
 
-                if len(employees) == 0:
-                    consecutive_empty += 1
-                    blocked = is_blocked(source)
-                    status = "CLOUDFLARE BLOCK" if blocked else "empty/unexpected page"
-                    print(f"  WARNING: 0 rows — {status} (consecutive: {consecutive_empty}/{MAX_CONSECUTIVE_EMPTY})")
-                    dump_page_snippet(source, f"page {page}")
+                        source = driver.page_source
+                        employees = parse_employees(source)
+                        insert_employees(conn, employees, page)
 
-                    if consecutive_empty >= MAX_CONSECUTIVE_EMPTY:
-                        print(f"\n  GIVING UP: {consecutive_empty} consecutive empty pages. Last page was {page}.")
-                        print("  Re-run to resume from this page once the block clears.")
-                        break
+                        pages_done += 1
+                        session_total += 1
+                        total_employees = conn.execute("SELECT COUNT(*) FROM employees").fetchone()[0]
+                        print(f"Page {page}/{args.end_page} — {len(employees)} employees found  (total in DB: {total_employees})")
 
-                    # Exponential-ish backoff: index into BACKOFF_DELAYS, clamp to last value
-                    backoff = BACKOFF_DELAYS[min(consecutive_empty - 1, len(BACKOFF_DELAYS) - 1)]
-                    print(f"  Backing off {backoff}s before next attempt...")
-                    time.sleep(backoff)
-                else:
-                    consecutive_empty = 0  # reset on any successful page
+                        if len(employees) == 0:
+                            consecutive_empty += 1
+                            blocked = is_blocked(source)
+                            status = "CLOUDFLARE BLOCK" if blocked else "empty/unexpected page"
+                            print(f"  WARNING: 0 rows — {status} (consecutive: {consecutive_empty}/{MAX_CONSECUTIVE_EMPTY})")
+                            dump_page_snippet(source, f"page {page}")
+
+                            if consecutive_empty >= MAX_CONSECUTIVE_EMPTY:
+                                print(f"\n  Pass {pass_num} stopping: {consecutive_empty} consecutive empty pages.")
+                                break
+
+                            backoff = BACKOFF_DELAYS[min(consecutive_empty - 1, len(BACKOFF_DELAYS) - 1)]
+                            print(f"  Backing off {backoff}s before next attempt...")
+                            time.sleep(backoff)
+                        else:
+                            consecutive_empty = 0
+
+                    except KeyboardInterrupt:
+                        raise
+                    except Exception as exc:
+                        print(f"  ERROR on page {page}: {exc} — skipping")
 
             except KeyboardInterrupt:
                 raise
-            except Exception as exc:
-                print(f"  ERROR on page {page}: {exc} — skipping")
+            finally:
+                quit_driver(driver, tmpdir)
+
+            print(f"Pass {pass_num} done: {pages_done} pages scraped.")
+
+            # Brief pause between passes to let any soft block cool down
+            remaining = [p for p in full_range if p not in get_scraped_pages(conn)]
+            if remaining and pass_num < max_passes:
+                print(f"  {len(remaining)} pages still missing. Waiting 30s before next pass...")
+                time.sleep(30)
 
     except KeyboardInterrupt:
-        print(f"\nStopped. {pages_done} pages scraped this session.")
+        print(f"\nStopped. {session_total} pages scraped this session.")
     finally:
-        quit_driver(driver, tmpdir)
         conn.close()
 
-    print(f"Done. {pages_done} pages scraped this session.")
+    print(f"Done. {session_total} pages scraped this session.")
 
 
 if __name__ == "__main__":

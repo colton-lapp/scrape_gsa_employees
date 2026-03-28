@@ -7,59 +7,76 @@ Data source is open federal pay data. ~400 pages, ~25 employees per page (~10,00
 ## Setup
 
 ```bash
-python3 -m pip install beautifulsoup4 requests lxml selenium webdriver-manager undetected-chromedriver
+uv venv --python 3.11
+source .venv/bin/activate
+uv sync
 ```
 
 Requires **Google Chrome 138** installed. The scraper runs Chrome visibly (not headless) to bypass Cloudflare bot detection — expect a Chrome window to open while it runs.
 
-## Usage
+## Workflow
+
+Three scripts run in sequence:
+
+### Step 1 — Scrape listing pages
+```bash
+python3 scrape_listings.py
+```
+Scrapes the paginated employer listing (400 pages) to collect names, truncated job titles, and profile URLs. Auto-resumes if interrupted; retries up to 5 passes to catch any skipped pages.
 
 ```bash
-# Scrape everything (auto-resumes if interrupted)
-python3 scraper.py
+python3 scrape_listings.py --start-page 50 --end-page 100  # specific range
+python3 scrape_listings.py --fill-gaps                      # fill any gaps in the DB
+python3 scrape_listings.py --delay-min 5 --delay-max 10     # slower/safer delays
+```
 
-# Scrape a specific range
-python3 scraper.py --start-page 50 --end-page 100
+### Step 2 — Scrape individual profile pages
+```bash
+python3 scrape_profiles.py
+```
+Visits each employee's profile page to collect salary, calendar year, and full employment history. Skips anyone already enriched; retries up to 5 passes automatically.
 
-# Export collected data to CSV
-python3 scraper.py --export-csv employees.csv
+```bash
+python3 scrape_profiles.py --limit 50   # process at most 50 profiles (testing)
+```
 
-# Adjust delay between pages (default: 3–6s random)
-python3 scraper.py --delay-min 5 --delay-max 10
+### Step 3 — Export to CSV
+```bash
+python3 export_csv.py                   # writes employees.csv
+python3 export_csv.py --out results.csv # custom filename
 ```
 
 ## Output
 
-Data is stored in `data/employees.db` (SQLite). Fields captured per employee:
+Data is stored in `data/employees.db` (SQLite). The CSV export includes:
 
-| Field | Example |
-|---|---|
-| name | Robert Stafford |
-| job_title | Am Management |
-| employer | GENERAL SERVICES ADMINISTRATION |
-| profile_url | https://opengovpay.com/fd/robert-stafford-c/184102343 |
-| page_number | 1 |
-| scraped_at | 2026-03-28T13:54:47+00:00 |
+| Field | Example | Notes |
+|---|---|---|
+| name | Robert Stafford | |
+| job_title | Am Management | Truncated — from listing page |
+| most_recent_role | am management | Last entry from employment history |
+| salary | $221,900 | From profile page |
+| salary_year | 2024 | |
+| employer | GENERAL SERVICES ADMINISTRATION | |
+| profile_url | https://opengovpay.com/fd/... | |
+| page_number | 1 | |
+| scraped_at | 2026-03-28T13:54:47+00:00 | When listing was scraped |
+| detail_scraped_at | 2026-03-28T14:50:02+00:00 | When profile was scraped |
 
-> Note: job titles appear abbreviated (e.g. "Am Management", "Al Attorney") — this matches how the source site displays OPM occupation codes.
-
-## Resume behavior
-
-The scraper tracks completed pages in `scraped_pages` table. On restart it automatically picks up from the last unfinished page. Override with `--start-page N`.
+> **Note on job titles:** Titles on the listing page appear truncated (e.g. "Am Management", "Ing"). The `most_recent_role` column and the `prior_titles` JSON in the DB contain full historical titles from the profile page, which can be used to infer the full current title.
 
 ## Cloudflare block handling
 
-If the site starts returning empty pages (a sign of a soft block), the scraper will:
-1. Print the page content snippet so you can see what was returned
-2. Apply increasing backoff delays: 15s → 30s → 60s → 120s between retries
-3. Give up and exit cleanly after **5 consecutive empty pages**
-
-When this happens, wait a few minutes and re-run — it will resume where it left off.
+Both scraping scripts use the same strategy if pages start returning empty:
+1. Print a snippet of the page content for diagnosis
+2. Apply increasing backoff delays: 15s → 30s → 60s → 120s
+3. Stop the current pass after **5 consecutive empty pages**, then retry up to 4 more times with a 30s cooldown between passes
 
 ## Inspect the database
 
 ```bash
-sqlite3 data/employees.db "SELECT name, job_title FROM employees LIMIT 10;"
+sqlite3 data/employees.db "SELECT name, job_title, salary FROM employees LIMIT 10;"
 sqlite3 data/employees.db "SELECT COUNT(*) FROM employees;"
+sqlite3 data/employees.db "SELECT COUNT(*) FROM employees WHERE detail_scraped_at IS NOT NULL;"
 sqlite3 data/employees.db "SELECT MAX(page_number) FROM scraped_pages;"
 ```
